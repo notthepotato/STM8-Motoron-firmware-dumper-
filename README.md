@@ -149,4 +149,6 @@ SWIM is the fast way in. CPU is locked at 240 MHz — keep power scaling off.
 
 ---
 
-Derived from esp-stlink © 2017 Hagen Fritsch, GPLv3+. This port is GPLv3+.
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). Derived from esp-stlink © 2017 Hagen Fritsch (GPLv3+); changes © 2026 notthepotato.
