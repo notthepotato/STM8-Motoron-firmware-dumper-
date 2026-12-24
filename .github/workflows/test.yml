@@ -1,0 +1,20 @@
+name: Tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: esp32s3-stm8-swim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install platformio pyserial
+      - name: Firmware and dump.py against a simulated STM8
+        run: test/host/run.sh
+      - name: Build for the Cardputer
+        run: pio run

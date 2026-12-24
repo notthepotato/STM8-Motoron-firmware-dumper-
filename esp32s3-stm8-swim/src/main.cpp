@@ -63,7 +63,7 @@ static void self_test() {
   } else {
     Serial.printf("SWIM entry OK. sync = %d cycles (~%d us, expect ~16us)\r\n",
                   d, d / 240);
-    Serial.println(F("Link is good. Run stm8flash to read the device."));
+    Serial.println(F("Link is good. Now read the chip with dump.py (or stm8flash)."));
   }
   Serial.println(F("======================"));
 }
@@ -85,6 +85,8 @@ static void handle_command() {
       break;
     case CMD_INIT:
       result = swim_entry();
+      // stm8flash expects 80 MHz cycles, as counted by the original, and warns about anything else.
+      if (result > 0) result /= 3;
       cmd_buf[cmd_idx++] = result >> 8;
       cmd_buf[cmd_idx++] = result;
       break;
@@ -111,14 +113,20 @@ static void handle_command() {
 void setup() {
   setCpuFrequencyMhz(240);   // SWIM timing assumes a fixed 240 MHz clock
   swim_init();
-  Serial.begin(921600);      // baud is ignored over native USB CDC
-  delay(50);
-  Serial.println(F("\r\nESP32-S3 STM8 SWIM (esp-stlink compatible) — send '?' to self-test"));
+  Serial.setRxBufferSize(1024);  // the longest command (260 bytes) doesn't fit the default 256
+  Serial.begin(921600);          // baud is ignored over native USB CDC
+  // No greeting here: it would wait in the USB buffer and stm8flash would take it for the answer to
+  // its first command.
 }
 
 void loop() {
+  // A program that was stopped halfway through a command must not spoil the next one's first.
+  static uint32_t last_byte = 0;
+  if (cmd_idx > 0 && !Serial.available() && millis() - last_byte > 500) cmd_idx = 0;
+
   while (Serial.available()) {
     uint8_t b = (uint8_t)Serial.read();
+    last_byte = millis();
 
     // Interactive self-test trigger (not part of the binary protocol).
     if (cmd_idx == 0 && b == '?') { self_test(); continue; }

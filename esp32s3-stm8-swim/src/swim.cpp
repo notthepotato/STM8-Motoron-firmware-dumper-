@@ -77,11 +77,12 @@ static uint32_t TIMEOUT = 0x7FF * 3;
 #define BIT3 (1u << 3)
 #define BIT8 (1u << 8)
 
-#ifndef MAX
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-#endif
+// How often one byte is sent again before giving up. Interrupts are off meanwhile, so without a limit
+// a target that refuses everything would end in a watchdog reset.
+#define MAX_NACKS 20
 
-// ===================== Interrupt control (Xtensa LX7) =======================
+// ===================== Interrupts and cycle counter (Xtensa LX7) ============
+#if defined(__XTENSA__)
 #define RSIL(r)   __asm__ __volatile__("rsil %0,15 ; esync" : "=a"(r))
 #define WSR_PS(w) __asm__ __volatile__("wsr %0,ps ; esync" ::"a"(w) : "memory")
 
@@ -91,19 +92,25 @@ static inline uint32_t enter_critical(void) {
   return state;
 }
 static inline void leave_critical(uint32_t state) { WSR_PS(state); }
-
-// ===================== Cycle counter ========================================
 static inline uint32_t IRAM_ATTR get_ccount(void) {
   uint32_t ccount;
   __asm__ __volatile__("rsr %0,ccount" : "=a"(ccount));
   return ccount;
 }
+#else   // the PC tests in test/host
+#define enter_critical()  host_irq_off()
+#define leave_critical(s) host_irq_restore(s)
+#define get_ccount()      host_ccount()
+#endif
 static inline void IRAM_ATTR sync_ccount(uint32_t next) {
-  while ((int32_t)get_ccount() - (int32_t)next < 0)
+  // Subtract first, then look at the sign. Written as (int32_t)a - (int32_t)b < 0 the compiler may
+  // turn it into a < b, which goes wrong every 9 seconds, when the counter passes 2^31: the wait
+  // ends early, or lasts 9 seconds.
+  while ((int32_t)(get_ccount() - next) < 0)
     ;
 }
 
-// ===================== Bit-level primitives (ported verbatim) ===============
+// ===================== Bit-level primitives (from the original) ===============
 static inline void IRAM_ATTR finish_sync(uint32_t last) {
   sync_ccount(last + BIT_TOTAL_PERIOD_LENGTH - SHORT_PERIOD_LENGTH);
   SET_PIN_HIGH(SWIM_MASK);
@@ -152,6 +159,25 @@ static int IRAM_ATTR read_bit(uint32_t *start) {
   return READ_PIN(SWIM_MASK);  // 0 (low) or SWIM_HIGH (high)
 }
 
+// Reads the bit after one that started at *start.
+//
+// A 0 keeps the line low for 20 of its 22 clocks, so the line has to be seen high before a low can
+// mean "next bit". The original relied on the ESP8266 being slow enough to look only after the line
+// had gone high. The S3 is quicker, and took the end of a 0 for the start of the next bit.
+// The high part is only 250 ns. If it slips by unseen, carry on from where the bit should start.
+static int IRAM_ATTR read_next_bit(uint32_t *start) {
+  uint32_t due = *start + BIT_TOTAL_PERIOD_LENGTH;
+  sync_ccount(*start + 17 * SWIM_CLOCK);
+  while (!READ_PIN(SWIM_MASK)) {
+    if ((int32_t)(get_ccount() - due) >= 0) {
+      *start = due;
+      sync_ccount(due + BIT_HALF_TIME);
+      return READ_PIN(SWIM_MASK);
+    }
+  }
+  return read_bit(start);
+}
+
 static int IRAM_ATTR read_byte(void) {
   uint32_t next;
   int status;
@@ -160,15 +186,15 @@ static int IRAM_ATTR read_byte(void) {
   uint32_t result = 0;
   uint32_t parity = 0;
   for (uint32_t i = 0; i < 9; i++) {
-    sync_ccount(next + 18 * SWIM_CLOCK);
-    int bit = read_bit(&next);
+    int bit = read_next_bit(&next);
     if (bit == SWIM_ERROR_READ_BIT_TIMEOUT) return -(int)i - 20;  // mark which bit
     result = result << 1 | !!bit;
     parity ^= result;
   }
   next += BIT_TOTAL_PERIOD_LENGTH;
+  sync_ccount(next - SWIM_CLOCK);  // the target may still be holding the line low; don't push against it
   PIN_AS_OUTPUT(SWIM_MASK);
-  write_bit_sync(next, 0, !(parity & 1));
+  write_bit_sync(next, 1, !(parity & 1));
   finish_sync(next);
   PIN_AS_INPUT(SWIM_MASK);
   if (parity & 1) return SWIM_ERROR_PARITY;
@@ -180,13 +206,15 @@ static int IRAM_ATTR send_command(uint32_t cmd, size_t len, const uint8_t *data)
   uint32_t next = get_ccount() + SETTLE_GAP;
   int status = write_byte(&next, cmd, BIT3);
   if (status != SWIM_HIGH) return status < 0 ? status : SWIM_ERROR_NACK;
-  for (size_t i = 0; i < len; i++) {
-    next = MAX(next + BIT_TOTAL_PERIOD_LENGTH, get_ccount() + SETTLE_GAP);
+  int nacks = 0;
+  for (size_t i = 0; i < len;) {
+    next += BIT_TOTAL_PERIOD_LENGTH;
+    sync_ccount(next - SWIM_CLOCK);  // a NACK holds the line low until about here
     PIN_AS_OUTPUT(SWIM_MASK);
     int st = write_byte(&next, data[i], BIT8);
-    if (st == SWIM_HIGH) continue;       // ACK
-    else if (st == 0) i--;               // NACK -> resend
-    else if (st < 0) return st;
+    if (st < 0) return st;
+    if (st == SWIM_HIGH) { i++; nacks = 0; }           // ACK
+    else if (++nacks > MAX_NACKS) return SWIM_ERROR_NACK;  // else NACK -> send it again
   }
   return 0;
 }
@@ -269,19 +297,14 @@ int swim_entry(void) {
   return duration;
 }
 
+// NRST is open drain: pulled low, or let go so that the STM8's own pull-up raises it. The STM8 pulls
+// this pin low itself when it resets, so it must never be driven high.
 void reset(int on) {
-  if (on == 0xFF) {
-    PIN_AS_INPUT(NRST_MASK);
-  } else {
-    PIN_AS_OUTPUT(NRST_MASK);
-    on ? SET_PIN_LOW(NRST_MASK) : SET_PIN_HIGH(NRST_MASK);
-  }
+  (on && on != 0xFF) ? SET_PIN_LOW(NRST_MASK) : SET_PIN_HIGH(NRST_MASK);
 }
 
 void swim_init(void) {
-  // Configure pads: SWIM input+pullup by default, NRST high output.
   pinMode(SWIM_GPIO, INPUT_PULLUP);
-  pinMode(NRST_GPIO, OUTPUT);
-  SET_PIN_HIGH(NRST_MASK);
-  GP_OEN(NRST_MASK);
+  SET_PIN_HIGH(NRST_MASK);  // released before it becomes an output, so starting up doesn't reset the target
+  pinMode(NRST_GPIO, OUTPUT_OPEN_DRAIN);
 }

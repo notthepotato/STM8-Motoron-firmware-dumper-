@@ -3,15 +3,15 @@
 Turns an **original M5 Cardputer** (ESP32-S3) into an STM8 SWIM programmer that
 your laptop drives with **`stm8flash`** — no ST-Link, no extra microcontroller.
 It's a port of [rumpeltux/esp-stlink](https://github.com/rumpeltux/esp-stlink)
-(ESP8266 → ESP32-S3), keeping the exact same USB serial protocol, so the PC side
-is already solved: `stm8flash -c espstlink …`.
+(ESP8266 → ESP32-S3), keeping the exact same USB serial protocol, so
+`stm8flash -c espstlink …` works with it. For just reading a chip there's `dump.py`,
+which is one file and needs nothing compiled.
 
 Use case here: dump the firmware off a Pololu Motoron's STM8.
 
-> ⚠️ **Expect to tune the timing.** The original counts CPU cycles at 80 MHz; the
-> S3 runs at 240 MHz, so every cycle constant was re-timed (×3), but GPIO latency
-> differs, so the first flash may need small nudges (see **Tuning**). The `?`
-> self-test makes that loop fast.
+> ⚠️ The timing has been tested against a simulated STM8, with fast and slow GPIO and
+> the chip's clock 5% off either way, but not yet on a real one. The `?` self-test
+> and `dump.py --check` tell you whether the link works before you trust a dump.
 
 ---
 
@@ -107,32 +107,43 @@ Open the serial monitor, type a single `?`, Enter. You want:
 SWIM entry OK. sync = ~3840 cycles (~16 us, expect ~16us)
 ```
 
-- `SYNC_TIMEOUT_1` → target never pulled SWIM low: check the 1 kΩ pull-up, the
-  3.3 V supply, and that you’re on the real SWIM pad.
-- Entry OK but §5 gives read errors → see **Tuning**.
+`SYNC_TIMEOUT_1` means the target never pulled SWIM low: check the 1 kΩ pull-up, the
+3.3 V supply, and that you’re on the real SWIM pad.
+
+Close the monitor afterwards, since only one program can use the port.
 
 ## 5. Dump the firmware
 
-Use the `stm8flash` fork with the `espstlink` backend
-(<https://github.com/rumpeltux/stm8flash>). On Windows you can build it under
-MSYS2/MinGW, or run it from WSL. Then (replace part + COM port):
+**Windows:** double-click **`dump.bat`** and type the part number printed on the chip.
+
+**Anywhere:** `pip install pyserial`, then
 
 ```
-stm8flash -c espstlink -p stm8s003f3 -s flash  -r flash.bin
-stm8flash -c espstlink -p stm8s003f3 -s eeprom -r eeprom.bin
-stm8flash -c espstlink -p stm8s003f3 -s opt    -r option_bytes.bin
+python dump.py stm8s003f3          (use the exact part on your chip)
 ```
 
-`-p` must match the exact STM8 marked on the chip (`stm8s003f3`, `stm8s103f3`,
-`stm8l051f3`, …).
+You get a folder with `flash.bin`, `eeprom.bin` and `options.bin`. It finds the
+Cardputer by itself (`--port COM5` if it can't), reads everything twice and only
+saves if both passes match. It has no way to write to the chip's flash, EEPROM or
+option bytes. `python dump.py --check` only tests the wiring.
+
+<details><summary>With stm8flash instead</summary>
+
+Use the fork with the `espstlink` backend (<https://github.com/rumpeltux/stm8flash>).
+It needs Linux, macOS or WSL. Set `-d` to your serial port:
+
+```
+stm8flash -c espstlink -d /dev/ttyACM0 -p stm8s003f3 -s flash  -r flash.bin
+stm8flash -c espstlink -d /dev/ttyACM0 -p stm8s003f3 -s eeprom -r eeprom.bin
+```
+</details>
 
 ## 6. ⚠️ Read-out protection (don’t brick the dump)
 
-If the STM8’s **ROP** option byte is set, SWIM flash reads return an error or
-garbage. On STM8 the only way to clear ROP is a disable that triggers a **full
-mass-erase** — destroying the firmware you want. So **read only**: never write
-option bytes, never “unlock.” If flash reads fail but the self-test passes, ROP
-is probably on — that’s a stop point, not a wiring bug.
+If the STM8’s **ROP** option byte is set, its flash can't be read over SWIM.
+`dump.py` checks for that first and stops. The only way to clear ROP triggers a
+**full mass-erase**, destroying the firmware you want. So **read only**: never write
+option bytes, never “unlock.”
 
 ## 7. Tuning (only if reads are flaky)
 
@@ -143,9 +154,15 @@ In `src/swim.cpp`:
 #define SHORT_PERIOD_LENGTH  81   // low-pulse width that encodes a bit
 ```
 
-If `?` passes but `stm8flash` reports `PARITY` / `READ_BIT_TIMEOUT`, nudge
+Try shorter wires and a 680 Ω pull-up first. If `?` passes but reads still report
+damaged bytes (`PARITY` / `READ_BIT_TIMEOUT` in stm8flash), nudge
 `SHORT_PERIOD_LENGTH` by ±a few first, then `SWIM_CLOCK`. A logic analyzer on
 SWIM is the fast way in. CPU is locked at 240 MHz — keep power scaling off.
+
+## 8. Tests
+
+`test/host/run.sh` (Linux) runs the real firmware code against a simulated STM8, and
+`dump.py` against that. GitHub runs it on every push and builds the firmware too.
 
 ---
 

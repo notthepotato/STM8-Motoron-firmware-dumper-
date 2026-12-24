@@ -25,7 +25,7 @@ extern "C" {
 
 void    swim_init(void);
 int     swim_entry(void);                 // returns sync-pulse duration (cycles) or negative error
-void    reset(int on);                    // 1=assert low, 0=drive high, 0xFF=release (pull-up input)
+void    reset(int on);                    // 1=pull low, 0 or 0xFF=let go (the STM8's pull-up raises it)
 int     srst(void);                       // SWIM soft reset command
 int     rotf(const uint8_t *len_and_address_spec, uint8_t *dest);   // read-on-the-fly
 int     wotf(const uint8_t *data);        // write-on-the-fly
